@@ -27,6 +27,8 @@ INDEX_FILE = MEMORY_DIR / "MEMORY.md"
 REVIEW_REPORT = MEMORY_DIR / "review-report.md"
 DISMISSED_FILE = MEMORY_DIR / ".dismissed"
 SECOND_MODEL = os.environ.get("MM_SECOND_MODEL", "qwen3.8-max")
+MODEL = LLM_MODEL
+FALLBACK_MODEL = os.environ.get("MM_FALLBACK_MODEL", "deepseek-v4-pro")
 _LLM_WORKERS = 5   # 并行 LLM 审计的线程数(urlopen 阻塞 I/O,多线程可真实并发打到 proxy)
 _LLM_RETRIES = 2   # flash 偶发 403,单次调用带退避重试
 
@@ -133,7 +135,7 @@ def _call_llm_once(payload: bytes, timeout: int) -> str:
         ).strip()
 
 
-def _call_llm(prompt: str, model: str = LLM_MODEL,
+def _call_llm(prompt: str, model: str = MODEL,
               max_tokens: int = 500, temperature: float = 0.3, timeout: int = 30) -> str:
     payload = json.dumps({
         "model": model,
@@ -566,8 +568,22 @@ def _deep_audit(fm_cache: list[dict]) -> list[dict]:
     # 按最近修改时间轮转：每次审最新的一批，连续跑几天可覆盖全部记忆
     # （原先按最旧优先，导致最新写入的记忆永远轮不到审计）
     candidates = sorted(fm_cache, key=lambda fm: -fm["path"].stat().st_mtime)[:max_candidates]
+    results = _run_entries(candidates, None, guide_text)
+    # 首选模型（flash）整批失败时换 pro 重跑一次，避免 L3 审计整轮空转
+    if candidates and all("error" in r for r in results) and MODEL != FALLBACK_MODEL:
+        alt = _run_entries(candidates, FALLBACK_MODEL, guide_text)
+        if sum("error" not in r for r in alt) > 0:
+            results = alt
+    return results
+
+
+def _run_entries(candidates: list[dict], model: str | None, guide_text: str) -> list[dict]:
     with ThreadPoolExecutor(max_workers=_LLM_WORKERS) as ex:
-        return list(ex.map(_deep_audit_entry, candidates, [guide_text] * len(candidates)))
+        if model is None:
+            return list(ex.map(_deep_audit_entry, candidates, [guide_text] * len(candidates)))
+        return list(ex.map(
+            _single_model_audit_entry,
+            candidates, [model] * len(candidates), [guide_text] * len(candidates)))
 
 
 def _consolidation_pass(fm_cache: list[dict]) -> list[dict]:
@@ -1149,7 +1165,7 @@ def format_html(result: dict) -> str:
         if seg.get("check") == "stale_frontmatter":
             summary_parts.append(f'<span class="tag-warn">段与文件名不符 {seg["ns"]}/{seg["file"]}</span>')
     if not result.get("audit_results"):
-        summary_parts.append('<span style="font-size:11px;color:#b2bec3">未跑 LLM 深度审计</span>')
+        summary_parts.append('<span style="font-size:11px;color:#b2bec3">未跑 LLM 深度审计（本次周期未启用）</span>')
     parts.append(" | ".join(summary_parts))
 
     for a in result.get("ns_alias", []):
@@ -1214,18 +1230,26 @@ def format_html(result: dict) -> str:
     model_disagreements = result.get("model_disagreements", [])
 
     if audit_errors:
-        err_rows = "".join(
-            f'<tr><td class="mem-name">{r["file"][:30]}</td>'
-            f'<td style="font-size:11px;color:#636e72">{r["error"][:80]}</td></tr>\n'
-            for r in audit_errors_list
-        )
-        parts.append(
-            f'<br><div style="font-size:12px;font-weight:700;color:#e17055;margin-top:8px">'
-            f'审计失败 ({audit_errors}/{audit_errors + len(audit_results)} 条，结论未知)</div>'
-            f'<table class="data-table">'
-            f'<col style="width:35%"><col style="width:65%">'
-            f'<tr><th>文件</th><th>错误</th></tr>{err_rows}</table>'
-        )
+        # 全部条目同一错误 = 模型/上游整体不可用，逐条列文件是噪声，只报一句
+        distinct = {r["error"] for r in audit_errors_list}
+        if len(distinct) == 1:
+            parts.append(
+                f'<br><div style="font-size:12px;font-weight:700;color:#d63031;margin-top:8px">'
+                f'LLM 深度审计全部失败 ({audit_errors} 条)：{distinct.pop()[:80]}</div>'
+            )
+        else:
+            err_rows = "".join(
+                f'<tr><td class="mem-name">{r["file"][:30]}</td>'
+                f'<td style="font-size:11px;color:#636e72">{r["error"][:80]}</td></tr>\n'
+                for r in audit_errors_list
+            )
+            parts.append(
+                f'<br><div style="font-size:12px;font-weight:700;color:#e17055;margin-top:8px">'
+                f'审计失败 ({audit_errors}/{audit_errors + len(audit_results)} 条，结论未知)</div>'
+                f'<table class="data-table">'
+                f'<col style="width:35%"><col style="width:65%">'
+                f'<tr><th>文件</th><th>错误</th></tr>{err_rows}</table>'
+            )
 
     auto_items = [r for r in audit_results if r.get("action") in ("keep", "demote", None)]
 
