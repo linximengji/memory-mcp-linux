@@ -142,7 +142,8 @@ def _call_llm(prompt: str, model: str = MODEL,
         "messages": [{"role": "user", "content": prompt}],
         "max_tokens": max_tokens,
         "temperature": temperature,
-        "thinking": {"type": "enabled"},
+        # 审计 prompt 小，思考 token 会吃掉预算导致正文为空；关掉只求直接出 JSON
+        "thinking": {"type": "disabled"},
     }).encode("utf-8")
     err = ""
     for attempt in range(_LLM_RETRIES + 1):
@@ -552,9 +553,12 @@ def _audit_verdict(fm: dict, parsed: dict) -> dict:
 def _deep_audit_entry(fm: dict, guide_text: str) -> dict:
     """Audit a single entry with the primary model. Pure: builds prompt, calls LLM, parses JSON."""
     name = fm.get("name", "")
-    reply = _call_llm(_build_audit_prompt(fm, guide_text), max_tokens=300, temperature=0.3, timeout=45)
+    # @tag 钉死模型：裸 model 名会走 L2 分类，长审计 prompt 实测被改派到 pro，thinking 烧光 max_tokens 正文为空
+    reply = _call_llm(f"@{MODEL} " + _build_audit_prompt(fm, guide_text), max_tokens=300, temperature=0.3, timeout=45)
     if reply.startswith("__LLM_ERROR__"):
         return {"file": name, "error": reply.split(":", 1)[1]}
+    if not reply.strip():
+        return {"file": name, "error": "empty response (reasoning truncated)"}
 
     parsed = _parse_audit_reply(reply)
     if parsed is None:
@@ -918,7 +922,8 @@ def _verify_file_paths(fm_cache: list[dict]) -> list[dict]:
 
 def _single_model_audit_entry(fm: dict, model: str, guide_text: str) -> dict:
     name = fm.get("name", "")
-    reply = _call_llm(_build_audit_prompt(fm, guide_text), model=model,
+    # proxy 对裸 model 名会走 L2 分类改写（实测改到 pro，thinking 烧光 max_tokens）；@tag 才能钉死模型
+    reply = _call_llm(f"@{model} " + _build_audit_prompt(fm, guide_text), model=model,
                       max_tokens=300, temperature=0.3, timeout=45)
     if reply.startswith("__LLM_ERROR__"):
         return {"file": name, "error": reply.split(":", 1)[1]}
@@ -942,14 +947,13 @@ def _multi_model_audit(fm_cache: list[dict],
     if flash_results is None:
         flash_results = _deep_audit(fm_cache)
 
-    candidates = sorted(fm_cache, key=lambda fm: _age_days(fm))[:15]
-
     flash_results = [r for r in flash_results if "error" not in r]
     if not flash_results:
         return []
+    # 只比对 flash 已经审过的条目，而不是「最旧 15 条」——后者和 flash 的轮转样本几乎不重叠
     logged = {r["file"] for r in flash_results}
     qwen_results = _run_single_model_audit(
-        [fm for fm in candidates if fm["name"] in logged], SECOND_MODEL)
+        [fm for fm in fm_cache if fm["name"] in logged], SECOND_MODEL)
 
     flash_by_name = {r["file"]: r for r in flash_results}
     qwen_by_name = {r["file"]: r for r in qwen_results if "error" not in r}
