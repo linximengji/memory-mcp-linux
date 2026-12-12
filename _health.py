@@ -790,15 +790,22 @@ _SEG_SPECS = {
             "是否给出了可复用的判断方法或操作顺序"),
 }
 
+# 建议项不参与 must 判定,命中后只作 advisory 提示,不进告警
+_COMPLETENESS_ADVISORY = {
+    "design": "是否指出了该决策的已知脆弱点；正文若是根因分析/排查法而非决策取舍，提示应为 sop 段",
+}
+
 _COMPLETENESS_STATE = MEMORY_DIR / ".completeness_state.json"
 _COMPLETENESS_WORKERS = 4
+_COMPLETENESS_BODY_LIMIT = 1500
 
 
 def _check_completeness(fm_cache: list[dict]) -> dict:
     """完整性用 LLM 判定，只判上次判定后新增或修改过的记忆。
 
     关键词匹配会把"开头一句定义"判成缺项目描述，误报太多，已废弃。
-    判定结果按文件 mtime 缓存，未变动的文件不再重复调用。
+    判定结果按文件 mtime + verdict 缓存：报错的条目下轮强制重判，不复用 error。
+    已 dismiss 的条目不再计入 issues。
     """
     state = {}
     if _COMPLETENESS_STATE.exists():
@@ -812,7 +819,8 @@ def _check_completeness(fm_cache: list[dict]) -> dict:
         if fm.get("segment") not in _SEG_SPECS:
             continue
         key = str(fm["path"])
-        if state.get(key, {}).get("mtime") == fm["path"].stat().st_mtime:
+        prev = state.get(key, {})
+        if prev.get("mtime") == fm["path"].stat().st_mtime and prev.get("verdict") != "error":
             continue
         todo.append(fm)
 
@@ -826,10 +834,11 @@ def _check_completeness(fm_cache: list[dict]) -> dict:
     except OSError:
         pass
 
+    dismissed = _load_dismissed()
     issues, undetermined = [], 0
     for fm in fm_cache:
         v = state.get(str(fm["path"]))
-        if not v:
+        if not v or fm.get("name", "") in dismissed:
             continue
         if v.get("verdict") == "error":
             undetermined += 1
@@ -840,7 +849,8 @@ def _check_completeness(fm_cache: list[dict]) -> dict:
                            "missing_elements": [v.get("missing", "")],
                            "check": "completeness"})
 
-    issues.sort(key=lambda r: (r["ns"], r["segment"], r["name"]))
+    # 非 design 段(真缺段要素)排前,报告截断时优先展示
+    issues.sort(key=lambda r: (r["segment"] == "design", r["ns"], r["segment"], r["name"]))
     return {"issues": issues, "undetermined": undetermined,
             "judged": len(state), "new": len(todo)}
 
@@ -848,28 +858,39 @@ def _check_completeness(fm_cache: list[dict]) -> dict:
 def _completeness_entry(fm: dict) -> dict:
     seg = fm.get("segment", "")
     spec, question = _SEG_SPECS[seg]
+    body = _strip_audit(fm.get("_body", ""))
+    truncated = len(body) > _COMPLETENESS_BODY_LIMIT
+    advisory = _COMPLETENESS_ADVISORY.get(seg)
     prompt = (
         "你在审核一条记忆是否够格放在它所属的段里。\n"
         f"段定义：{spec}\n"
-        f"判断：{question}\n\n"
-        f"记忆名：{fm.get('name', '')}\n"
+        f"判断：{question}\n"
+        + (f"附加提示（只写进 note，不影响 verdict）：{advisory}\n" if advisory else "")
+        + f"\n记忆名：{fm.get('name', '')}\n"
         f"描述：{fm.get('description', '') or '（无）'}\n"
-        f"正文：\n{_strip_audit(fm.get('_body', ''))[:1500]}\n\n"
-        '只回 JSON：{"verdict":"complete|incomplete","missing":"不完整时缺什么，一句话"}'
+        f"正文：\n{body[:_COMPLETENESS_BODY_LIMIT]}\n"
+        + ("（正文过长，此处只截取前 1500 字，勿据此判定不完整）\n" if truncated else "")
+        + '\n只回 JSON：{"verdict":"complete|incomplete","missing":"不完整时缺什么，一句话","note":"可选的段归属/脆弱点提示"}'
     )
-    reply = _call_llm(prompt, max_tokens=120, temperature=0.1, timeout=45)
+    reply = _call_llm(prompt, max_tokens=200, temperature=0.1, timeout=45)
     if reply.startswith("__LLM_ERROR__"):
         return {"verdict": "error"}
-    m = re.search(r"\{.*?\}", reply, re.DOTALL)
+    m = re.search(r"\{.*\}", reply, re.DOTALL)
     if not m:
         return {"verdict": "error"}
     try:
         parsed = json.loads(m.group())
     except json.JSONDecodeError:
         return {"verdict": "error"}
-    if parsed.get("verdict") == "incomplete":
-        return {"verdict": "incomplete", "missing": (parsed.get("missing") or "")[:80]}
-    return {"verdict": "complete"}
+    out = {"advisory": (parsed.get("note") or "")[:80]}
+    verdict = parsed.get("verdict")
+    # 误报兜底：被截断的正文不能作为"截断/不完整"的依据
+    if verdict == "incomplete" and not truncated:
+        out["verdict"] = "incomplete"
+        out["missing"] = (parsed.get("missing") or "")[:80]
+    else:
+        out["verdict"] = "complete"
+    return out
 
 
 _CONFIG_FILES = [
@@ -1131,7 +1152,19 @@ def _write_review_json(flagged: list[dict], all_issues: list[dict] | None = None
                 "action": action,
                 "reason": str(detail)[:120],
             })
-    _atomic_write(REVIEW_JSON, json.dumps(pending, ensure_ascii=False, indent=2) + "\n")
+    # 合并策略:flag 条目本次重算,后两类 issue 以磁盘上的存量为准,
+    # 否则本次未重判的存量问题会被整表覆盖丢失
+    issues_by_name = {it.get("name"): it for it in pending if it.get("action") != "keep"}
+    if REVIEW_JSON.exists():
+        try:
+            disk = json.loads(REVIEW_JSON.read_text("utf-8"))
+        except (json.JSONDecodeError, OSError):
+            disk = []
+        for it in disk:
+            if it.get("action") != "keep" and it.get("name") not in issues_by_name:
+                issues_by_name[it["name"]] = it
+    merged = [it for it in pending if it.get("action") == "keep"] + list(issues_by_name.values())
+    _atomic_write(REVIEW_JSON, json.dumps(merged, ensure_ascii=False, indent=2) + "\n")
 
 
 def _clear_review_json() -> None:
