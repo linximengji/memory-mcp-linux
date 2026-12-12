@@ -124,7 +124,9 @@ def _call_llm_once(payload: bytes, timeout: int) -> str:
         data=payload,
         headers={"Content-Type": "application/json",
                  "x-api-key": "sk-memory-health",
-                 "anthropic-version": "2023-06-01"},
+                 "anthropic-version": "2023-06-01",
+                 # 钉模型: 裸 model 名会被 proxy L1/L2 改派到 pro,pro 的 thinking 吃光 200 token 预算致空回复
+                 "x-proxy-model": MODEL},
         method="POST",
     )
     with urllib.request.urlopen(req, timeout=timeout) as resp:
