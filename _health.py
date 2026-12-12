@@ -1152,8 +1152,8 @@ def _write_review_json(flagged: list[dict], all_issues: list[dict] | None = None
                 "action": action,
                 "reason": str(detail)[:120],
             })
-    # 合并策略:flag 条目本次重算,后两类 issue 以磁盘上的存量为准,
-    # 否则本次未重判的存量问题会被整表覆盖丢失
+    # 合并策略:flag 条目本次重算;completeness 以本轮判定结果为准(判完即通过的要移除);
+    # broken_path/disagreement 这类未本轮重算的 issue 沿用磁盘存量
     issues_by_name = {it.get("name"): it for it in pending if it.get("action") != "keep"}
     if REVIEW_JSON.exists():
         try:
@@ -1161,7 +1161,8 @@ def _write_review_json(flagged: list[dict], all_issues: list[dict] | None = None
         except (json.JSONDecodeError, OSError):
             disk = []
         for it in disk:
-            if it.get("action") != "keep" and it.get("name") not in issues_by_name:
+            if it.get("action") not in ("keep", "completeness") \
+                    and it.get("name") not in issues_by_name:
                 issues_by_name[it["name"]] = it
     merged = [it for it in pending if it.get("action") == "keep"] + list(issues_by_name.values())
     _atomic_write(REVIEW_JSON, json.dumps(merged, ensure_ascii=False, indent=2) + "\n")
