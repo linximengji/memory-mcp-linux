@@ -43,7 +43,7 @@ def memory_update_wrapper(
     content: str | None = None,
     namespace: str | None = None,
 ) -> str:
-    """Update an existing memory. Only provided fields are changed. Use namespace to disambiguate name collisions."""
+    """Update an existing memory. content REPLACES the whole body (pass plain body text, not a full frontmatter block). Use namespace to disambiguate name collisions."""
     return memory_update(name, content, namespace=namespace)
 
 
